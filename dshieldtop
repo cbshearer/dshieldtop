@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Monitor DShield firewall activity and recent Cowrie password attempts."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import curses
+from dataclasses import dataclass
+from datetime import datetime
+import gzip
+from heapq import nlargest
+from ipaddress import ip_address
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+
+DEFAULT_LOG = Path("/srv/cowrie/var/log/cowrie/cowrie.json")
+FIREWALL_LOG = Path("/var/log/dshield.log")
+LOGIN_RESULTS = {"cowrie.login.success": "Accepted", "cowrie.login.failed": "Failed"}
+READ_SIZE = 64 * 1024
+HOUR = 3600
+DAY = 24 * HOUR
+FIVE_MINUTES = 300
+PERIOD_LABELS = {DAY: "24h", HOUR: "60m"}
+DAILY_ROTATION = re.compile(r"\d{4}-\d{2}-\d{2}")
+DESTINATION_PORT = re.compile(rb"\bPROTO=(TCP|UDP|SCTP|DCCP)\b.*?\bDPT=(\d{1,5})(?=\s|$)")
+SOURCE_ADDRESS = re.compile(rb"(?:^|\s)SRC=([0-9A-Fa-f:.]+)(?=\s|$)")
+ASCII_GRAPHICS = str.maketrans("┌┐└┘├┤┬─│█←→", "+++++++-|#<>")
+ACCENT_PAIR = 1
+ACCENT_COLORS = (
+    ("Cyan", curses.COLOR_CYAN),
+    ("Blue", curses.COLOR_BLUE),
+    ("Magenta", curses.COLOR_MAGENTA),
+    ("Red", curses.COLOR_RED),
+    ("Yellow", curses.COLOR_YELLOW),
+    ("Green", curses.COLOR_GREEN),
+    ("White", curses.COLOR_WHITE),
+)
+
+
+def newest_lines(log, position):
+    """Read complete lines backward from a snapshot of the file size."""
+    remainder = b""
+    skip_tail = True
+    while position:
+        start = max(0, position - READ_SIZE)
+        log.seek(start)
+        block = log.read(position - start)
+        if len(block) != position - start:
+            return  # The log was truncated while it was being read.
+        pieces = (block + remainder).split(b"\n")
+        remainder = pieces[0]
+        for line in reversed(pieces[1:]):
+            if skip_tail:
+                skip_tail = False  # Ignore a partial final line or trailing newline.
+                continue
+            yield line
+        position = start
+    if not skip_tail:
+        yield remainder
+
+
+def cowrie_time(value, local_clock=False):
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if local_clock and value.endswith("Z"):
+            moment = moment.replace(tzinfo=None)
+        return moment.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def cowrie_uses_local_clock(path):
+    """Detect Cowrie logs that label local wall time with a trailing Z."""
+    with path.open("rb") as log:
+        info = os.fstat(log.fileno())
+        for line in newest_lines(log, info.st_size):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            value = event.get("timestamp") if isinstance(event, dict) else None
+            utc = cowrie_time(value)
+            if utc is None:
+                continue
+            if not value.endswith("Z"):
+                return False
+            local = cowrie_time(value, local_clock=True)
+            if local is not None:
+                return abs(info.st_mtime - local) < 60 <= abs(info.st_mtime - utc)
+    return None
+
+
+def cowrie_event(line, local_clock):
+    if b"cowrie.login." not in line:
+        return None
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    event_id = event.get("eventid")
+    if not isinstance(event_id, str) or event_id not in LOGIN_RESULTS:
+        return None
+    return cowrie_time(event.get("timestamp"), local_clock), event
+
+
+def firewall_event(line, cutoff):
+    header, marker, fields = line.partition(b" DSHIELDINPUT ")
+    if not marker or not header.strip():
+        return None
+    stamp = header.split(None, 1)[0]
+    try:
+        if stamp.isdigit():
+            timestamp = int(stamp)
+        else:
+            timestamp = int(datetime.fromisoformat(stamp.decode().replace("Z", "+00:00")).timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
+    if timestamp < cutoff:
+        return None
+
+    port = None
+    match = DESTINATION_PORT.search(fields)
+    if match and (number := int(match[2])) <= 65535:
+        port = f"{number}/{match[1].decode().lower()}"
+
+    source = None
+    match = SOURCE_ADDRESS.search(fields)
+    if match:
+        try:
+            source = str(ip_address(match[1].decode("ascii")))
+        except ValueError:
+            pass
+    return timestamp, port, source
+
+
+@dataclass
+class LogFile:
+    version: tuple
+    offset: int
+    events: list
+    cutoff: float
+
+
+@dataclass
+class FirewallStats:
+    first_bucket: int
+    bucket_width: int
+    buckets: list[int]
+    total: int
+    ports: Counter[str]
+    sources: Counter[str]
+    available: bool
+    errors: list[str]
+
+
+class LogHistory:
+    def __init__(self, path):
+        self.path = path
+        self.files = {}
+
+    def log_paths(self, daily):
+        archives = {}
+        prefix = self.path.name + "."
+        for path in self.path.parent.glob(prefix + "*"):
+            rotation = path.name[len(prefix):].removesuffix(".gz")
+            if rotation.isdigit():
+                key = int(rotation)
+            elif daily and DAILY_ROTATION.fullmatch(rotation):
+                key = rotation
+            else:
+                continue
+            if key not in archives or path.suffix != ".gz":
+                archives[key] = path
+        return [self.path, *archives.values()]
+
+    def read_file(self, path, cutoff, parse, keep_older):
+        with path.open("rb") as raw:
+            info = os.fstat(raw.fileno())
+            if path != self.path and info.st_mtime < cutoff:
+                return None
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            record_cutoff = -math.inf if keep_older else cutoff
+            previous = self.files.get(path)
+            if previous and previous.cutoff > record_cutoff:
+                previous = None  # The wider window needs records skipped by the earlier scan.
+            if previous and previous.version == version:
+                return previous
+
+            offset, events = 0, []
+            if path.suffix == ".gz":
+                with gzip.GzipFile(fileobj=raw) as archive:
+                    for line in archive:
+                        event = parse(line, record_cutoff)
+                        if event is not None:
+                            events.append(event)
+            else:
+                if previous and previous.version[:2] == version[:2] and info.st_size > previous.version[2]:
+                    offset, events = previous.offset, previous.events.copy()
+                    record_cutoff = previous.cutoff
+                    raw.seek(offset)
+                while offset < info.st_size:
+                    line = raw.readline(info.st_size - offset)
+                    if not line.endswith(b"\n"):
+                        break  # Read the trailing partial line again after it is completed.
+                    offset += len(line)
+                    event = parse(line, record_cutoff)
+                    if event is not None:
+                        events.append(event)
+            return LogFile(version, offset, events, record_cutoff)
+
+    def read_logs(self, cutoff, parse, daily=False):
+        updated, errors, seen = {}, [], set()
+        records = []
+        for path in self.log_paths(daily):
+            try:
+                data = self.read_file(path, cutoff, parse, keep_older=daily)
+            except (OSError, EOFError) as exc:
+                reason = getattr(exc, "strerror", None) or str(exc)
+                errors.append(f"{path.name}: {reason}")
+                continue
+            if data is None:
+                continue
+            updated[path] = data
+            identity = data.version[:2]
+            if identity in seen:
+                continue  # The active log can be renamed while the files are being read.
+            seen.add(identity)
+            records.append(data.events)
+        self.files = updated
+        return records, errors
+
+
+class FirewallHistory(LogHistory):
+    def summarize(self, end, period):
+        cutoff = end - period
+        records, errors = self.read_logs(cutoff, firewall_event)
+        if period == DAY:
+            now = datetime.fromtimestamp(end - 1)
+            current_hour = end - 1 - now.minute * 60 - now.second
+            first_bucket, bucket_width = current_hour - (DAY - HOUR), HOUR
+        else:
+            first_bucket, bucket_width = cutoff // FIVE_MINUTES * FIVE_MINUTES, FIVE_MINUTES
+        total = 0
+        buckets = [0] * ((end - 1 - first_bucket) // bucket_width + 1)
+        ports, sources = Counter(), Counter()
+        for entries in records:
+            for timestamp, port, source in entries:
+                if not cutoff <= timestamp < end:
+                    continue
+                total += 1
+                if port is not None:
+                    ports[port] += 1
+                if source is not None:
+                    sources[source] += 1
+                if timestamp >= first_bucket:
+                    buckets[(timestamp - first_bucket) // bucket_width] += 1
+        return FirewallStats(first_bucket, bucket_width, buckets, total, ports, sources, bool(self.files), errors)
+
+
+@dataclass
+class CowrieStats:
+    attempts: list[tuple[float | None, dict]]
+    usernames: Counter[str]
+    passwords: Counter[str]
+    errors: list[str]
+
+
+class CowrieHistory(LogHistory):
+    local_clock = False
+    recent_period = HOUR
+
+    def summarize(self, now, limit, period):
+        try:
+            local_clock = cowrie_uses_local_clock(self.path)
+        except OSError:
+            local_clock = None
+        if local_clock is None:
+            for path in self.log_paths(daily=True)[1:]:
+                if path.suffix == ".gz":
+                    continue
+                try:
+                    local_clock = cowrie_uses_local_clock(path)
+                except OSError:
+                    continue
+                if local_clock is not None:
+                    break
+        if local_clock is not None and local_clock != self.local_clock:
+            self.files.clear()
+            self.local_clock = local_clock
+
+        cutoff = now - period
+
+        def parse(line, _cutoff):
+            return cowrie_event(line, self.local_clock)
+
+        records, errors = self.read_logs(now - max(period, self.recent_period), parse, daily=True)
+        if period == HOUR and self.recent_period == HOUR and sum(map(len, records)) < limit:
+            # A quiet hour can still show earlier login attempts from yesterday's log.
+            self.recent_period = DAY
+            records, errors = self.read_logs(now - DAY, parse, daily=True)
+        usernames, passwords = Counter(), Counter()
+        recent = []
+        for entries in records:
+            for timestamp, event in reversed(entries):
+                if timestamp is None or timestamp <= now:
+                    recent.append((timestamp, event))
+                if timestamp is None or not cutoff <= timestamp <= now:
+                    continue
+                username = event.get("username")
+                password = event.get("password")
+                if isinstance(username, str):
+                    usernames[username] += 1
+                if isinstance(password, str):
+                    passwords[password] += 1
+
+        attempts = nlargest(limit, recent, key=lambda entry: entry[0] if entry[0] is not None else -math.inf)
+        return CowrieStats(attempts, usernames, passwords, errors)
+
+
+def terminal_text(value):
+    """Escape attacker-controlled text before writing it to the terminal."""
+    if not isinstance(value, str):
+        return "-"
+    if not value:
+        return '""'
+    return json.dumps(value, ensure_ascii=True)[1:-1]
+
+
+def fit(value, width):
+    if len(value) > width:
+        return value[: width - 3] + "..."
+    return value.ljust(width)
+
+
+def draw_frame(write, row, col, width, body_rows, title, heading, *, joined=False, close=True):
+    left, right = ("├", "┤") if joined else ("┌", "┐")
+    line = "─" * (width - 2)
+    write(row, col, left + line + right, curses.A_DIM)
+    write(row, col + 1, f" {title} "[:width - 2], heading)
+    for inner_row in range(row + 1, row + body_rows + 1):
+        write(inner_row, col, "│", curses.A_DIM)
+        write(inner_row, col + width - 1, "│", curses.A_DIM)
+    if close:
+        write(row + body_rows + 1, col, "└" + line + "┘", curses.A_DIM)
+
+
+def draw_ranking(write, row, col, width, limit, counts, label, heading, period, *, joined=False, close=True):
+    leaders = counts.most_common(limit)
+    if len(leaders) == 1:
+        title = f"Top {label.removesuffix('s')} ({period})"
+    elif leaders:
+        title = f"Top {len(leaders)} {label} ({period})"
+    else:
+        title = f"Top {label} ({period})"
+    if len(title) > width - 3:
+        title = f"Top {label} ({period})"
+    draw_frame(write, row, col, width, limit, title, heading, joined=joined, close=close)
+    col += 1
+    width -= 2
+    if not leaders:
+        write(row + 1, col, f"No logged {label}"[:width], curses.A_DIM)
+        return
+
+    peak = leaders[0][1]
+    entries = [(terminal_text(key), count) for key, count in leaders]
+    count_width = max(4, len(f"{peak:,}"))
+    field_width = max(4, min(max(8, max(len(key) for key, _ in entries)), width - count_width - 4))
+    bar_width = max(0, min(24, width - field_width - count_width - 2))
+    for row, (key, count) in enumerate(entries, start=row + 1):
+        write(row, col, f"{fit(key, field_width)} {count:>{count_width},}"[:width])
+        if bar_width:
+            length = (count * bar_width + peak - 1) // peak
+            write(row, col + field_width + count_width + 2, "█" * length, heading)
+
+
+def draw_rankings(write, row, col, width, height, rankings, heading, period, *, split=False, joined=False, close=True):
+    height -= int(close)
+    if height < 2:
+        return
+    (first, first_label), (second, second_label) = rankings
+    if split:
+        first_width = (width - 2) // 2
+        draw_ranking(write, row, col, first_width, height - 1, first, first_label, heading, period,
+                     joined=joined, close=close)
+        draw_ranking(write, row, col + first_width + 2, width - first_width - 2, height - 1,
+                     second, second_label, heading, period, joined=joined, close=close)
+        return
+    slots = height - 2
+    if slots < 2:
+        first_limit, second_limit = height - 1, 0
+    else:
+        first_limit = min(max(4, slots // 3), slots - 1)
+        first_limit = max(first_limit, slots - max(1, len(second)))
+        first_limit = min(first_limit, max(1, len(first)))
+        second_limit = slots - first_limit
+    draw_ranking(write, row, col, width, first_limit, first, first_label, heading, period,
+                 joined=joined, close=close and not second_limit)
+    if second_limit:
+        draw_ranking(write, row + first_limit + 1, col, width, second_limit, second, second_label, heading, period,
+                     joined=True, close=close)
+
+
+def ranking_height(rankings, split):
+    rows = [max(1, len(counts)) + 1 for counts, _ in rankings]
+    return max(rows) if split else sum(rows)
+
+
+def draw_shared_rankings(write, row, col, width, height, network, credentials, heading, period, split=False):
+    minimum = 2 if split else 4
+    available = height - 1  # Leave room for the closing border.
+    if available < 2 * minimum:
+        draw_rankings(write, row, col, width, height, credentials, heading, period, split=split)
+        return
+
+    network_rows = max(minimum, available // 2 - 1)
+    network_rows = max(network_rows, available - ranking_height(credentials, split))
+    network_rows = min(network_rows, ranking_height(network, split), available - minimum)
+    draw_rankings(write, row, col, width, network_rows, network, heading, period, split=split, close=False)
+    draw_rankings(write, row + network_rows, col, width, height - network_rows, credentials, heading, period,
+                  split=split, joined=True)
+
+
+def draw_event_chart(write, top, width, rows, traffic, view, heading):
+    peak = max(traffic.buckets)
+    rows = min(rows, max(5, peak))
+    per_row = max(1, (peak + rows - 1) // rows)
+    inner_width = width - 2
+    axis = max(4, len(f"{rows * per_row:,}") + 1)
+    daily = view.period == DAY
+    label_width = 2 if daily else 5
+    bucket_count = len(traffic.buckets)
+    plot_width = max(bucket_count, inner_width - axis - label_width + 1)
+    bar_width = max(1, plot_width // bucket_count - 1)
+    span = plot_width - bar_width
+    positions = [1 + axis + i * span // (bucket_count - 1) for i in range(bucket_count)]
+    selected = max(0, bucket_count - 1 - view.bucket_ago)
+    start = datetime.fromtimestamp(traffic.first_bucket + selected * traffic.bucket_width).astimezone()
+    total = f"{traffic.total:,}" if traffic.available else "--"
+    if traffic.errors and traffic.available:
+        total += " (partial)"
+    total_label = f"{PERIOD_LABELS[view.period]} total {total}"
+    title = "Firewall events by hour (local)" if daily else "Firewall events per 5 min"
+    if len(title) + len(total_label) + 2 > width - 3:
+        title = "Firewall events by hour" if daily else "5-minute firewall events"
+    if len(title) + len(total_label) + 2 > width - 3:
+        title = "Hourly events" if daily else "5-minute events"
+    draw_frame(write, top, 0, width, rows + 3, f"{title}  {total_label}", heading, close=False)
+    detail = f"{start:%b %d %H:%M %Z}  {traffic.buckets[selected]:,} events"
+    if view.bucket_ago == 0:
+        detail += " (current)"
+    write(top + 1, 1, detail[:inner_width], curses.A_BOLD)
+
+    for level in range(rows, 0, -1):
+        row = top + 2 + rows - level
+        if level in (rows, 1) or level % max(2, rows // 3) == 0:
+            write(row, 1, f"{level * per_row:>{axis - 1},}", curses.A_DIM)
+        for index, count in enumerate(traffic.buckets):
+            if count > (level - 1) * per_row:
+                style = curses.A_BOLD if index == selected else heading
+                write(row, positions[index], "█" * bar_width, style)
+
+    bottom = top + 2 + rows
+    write(bottom, 1, f"{0:>{axis - 1}} ┬" + "─" * (plot_width - 1), curses.A_DIM)
+    write(bottom, positions[selected], "^", heading)
+    tick_step = 6 if daily else 3
+    ticks = [index for index in range(0, bucket_count - 1, tick_step)
+             if positions[-1] - positions[index] > label_width]
+    for index in (*ticks, bucket_count - 1):
+        date = datetime.fromtimestamp(traffic.first_bucket + index * traffic.bucket_width)
+        label = date.strftime("%H" if daily else "%H:%M")
+        write(bottom + 1, positions[index], label, curses.A_DIM)
+    return bottom + 2
+
+
+def draw_logins(write, row, col, width, height, logins, colors):
+    if height < 2 or width < 31:
+        return
+    time_width, result_width = 8, 4
+    show_ip = width >= 49
+    available = width - time_width - result_width - (4 if show_ip else 3)
+    ip_width = min(39, max(15, available // 3)) if show_ip else 0
+    user_width = min(24, max(8, (available - ip_width) // 3))
+    password_width = available - ip_width - user_width
+    heading = colors["heading"] | curses.A_BOLD
+    headers = [("Time", time_width)]
+    if show_ip:
+        headers.append(("Source IP", ip_width))
+    headers.extend((("Username", user_width), ("Password", password_width)))
+    labels = " ".join(fit(label, size) for label, size in headers)
+    write(row, col, labels + " Res", heading)
+
+    if not logins.attempts:
+        write(row + 1, col, "No Cowrie login attempts."[:width], curses.A_DIM)
+    for row, (stamp, event) in enumerate(logins.attempts[:height - 1], start=row + 1):
+        timestamp = datetime.fromtimestamp(stamp).strftime("%H:%M:%S") if stamp is not None else "-"
+        fields = [(timestamp, time_width)]
+        if show_ip:
+            fields.append((terminal_text(event.get("src_ip")), ip_width))
+        fields.extend(((terminal_text(event.get("username")), user_width),
+                       (terminal_text(event.get("password")), password_width)))
+        text = " ".join(fit(value, size) for value, size in fields)
+        result = LOGIN_RESULTS[event["eventid"]]
+        label = "OK" if result == "Accepted" else "Fail"
+        write(row, col, text)
+        write(row, col + len(text) + 1, label, colors[result] | curses.A_BOLD)
+
+
+def draw_login_panel(write, row, width, height, logins, colors, *, joined=False):
+    if height < 3:
+        return
+    heading = colors["heading"] | curses.A_BOLD
+    body_rows = height - 2
+    draw_frame(write, row, 0, width, body_rows, "Recent Cowrie logins", heading, joined=joined)
+    draw_logins(write, row + 1, 1, width - 2, body_rows, logins, colors)
+
+
+def draw_dashboard(write, top, width, end, traffic, logins, view, colors):
+    heading = colors["heading"] | curses.A_BOLD
+    if width < 38 or end - top < 10:
+        write(top, 0, "Enlarge the terminal for the dashboard.", curses.A_DIM)
+        if width >= 33:
+            draw_login_panel(write, top + 1, width, end - top - 1, logins, colors)
+        return
+
+    network = ((traffic.ports, "ports"), (traffic.sources, "source IPs"))
+    credentials = ((logins.usernames, "usernames"), (logins.passwords, "passwords"))
+    period = PERIOD_LABELS[view.period]
+    if width >= 64:
+        sidebar = max(26, min(50, width // 4 if width >= 112 else width // 3 - 2))
+        login_col = width - sidebar
+        network_col = login_col - sidebar - 2 if width >= 112 else login_col
+        left_width = network_col - 2
+        available = end - top
+        if network_col != login_col:
+            draw_rankings(write, top, network_col, sidebar, available, network, heading, period)
+            draw_rankings(write, top, login_col, sidebar, available, credentials, heading, period)
+        else:
+            draw_shared_rankings(write, top, network_col, sidebar, available,
+                                 network, credentials, heading, period)
+        rows = max(1, (end - top - 7) // 2)
+        login_row = draw_event_chart(write, top, left_width, rows, traffic, view, heading)
+        draw_login_panel(write, login_row, left_width, end - login_row, logins, colors, joined=True)
+        return
+
+    rows = max(1, (end - top - 13) // 3)
+    login_row = draw_event_chart(write, top, width, rows, traffic, view, heading)
+    login_height = max(4, (end - login_row) // 3)
+    draw_login_panel(write, login_row, width, login_height, logins, colors, joined=True)
+    rank_row = login_row + login_height
+    draw_shared_rankings(write, rank_row, 0, width, end - rank_row,
+                         network, credentials, heading, period, split=width >= 46)
+
+
+@dataclass
+class View:
+    paused: bool = False
+    period: int = HOUR
+    bucket_ago: int = 0
+    show_colors: bool = False
+    accent_colors: tuple[tuple[str, int], ...] = ()
+    accent_index: int = 0
+
+    @property
+    def alternate_period(self):
+        return HOUR if self.period == DAY else DAY
+
+
+def draw_color_palette(write, top, width, height, view, heading):
+    panel_width = min(width, 36)
+    if panel_width < 16 or height - top < 3:
+        write(top, 0, "Accent colors", heading)
+        return
+    if not view.accent_colors:
+        draw_frame(write, top, 0, panel_width, 1, "Accent colors", heading)
+        write(top + 1, 1, "No terminal colors available."[:panel_width - 2])
+        return
+
+    visible = min(len(view.accent_colors), height - top - 3)
+    first = max(0, view.accent_index - visible + 1)
+    draw_frame(write, top, 0, panel_width, visible + 1, "Accent colors", heading)
+    write(top + 1, 1, "  No.  Color", curses.A_DIM)
+    for index, (name, number) in enumerate(view.accent_colors[first:first + visible], start=first):
+        selected = index == view.accent_index
+        marker = ">" if selected else " "
+        write(top + 2 + index - first, 1, f"{marker} {number:>3}  {name}", heading if selected else curses.A_NORMAL)
+
+
+def draw_header(write, width, height, view, refreshed, colors):
+    title = "dshieldtop"
+    status = "Paused" if view.paused else "Live"
+    write(0, 0, title, colors["Accepted"] | curses.A_BOLD)
+    status_col = len(title) + 2
+    write(0, status_col, f"{refreshed}  {status}", curses.A_DIM)
+
+    if view.show_colors:
+        controls = (("c", "next"), ("C", "previous"), ("k", "back"), ("q", "quit"))
+    else:
+        pause_action = "resume" if view.paused else "pause"
+        controls = (
+            ("t", PERIOD_LABELS[view.alternate_period]),
+            ("space", pause_action),
+            ("r", "refresh"),
+            ("←/→", "inspect"),
+            ("c/C", "colors"),
+            ("k", "menu"),
+            ("q", "quit"),
+        )
+
+    key_col = status_col + len(refreshed) + 2 + len("Paused") + 3
+    groups = [(f"[{key}]", action) for key, action in controls]
+    double_spaced = len("  ".join(f"{key} {action}" for key, action in groups))
+    row, col = (0, key_col) if key_col + double_spaced <= width else (1, 0)
+    gap = 2 if double_spaced <= width else 1
+    heading = colors["heading"] | curses.A_BOLD
+    rows_used = 1
+    for key, action in groups:
+        length = len(key) + 1 + len(action)
+        if col and col + length > width:
+            row += 1
+            col = 0
+        if row >= max(1, height - 1):
+            break
+        write(row, col, key, heading)
+        write(row, col + len(key) + 1, action)
+        col += length + gap
+        rows_used = row + 1
+    return rows_used
+
+
+def draw(screen, logins, traffic, view, refreshed, colors):
+    height, columns = screen.getmaxyx()
+    width = columns - 1
+    screen.erase()
+    try:
+        "┌█".encode(screen.encoding or "ascii")
+        ascii_only = False
+    except UnicodeEncodeError:
+        ascii_only = True
+
+    def write(row, col, value, style=curses.A_NORMAL):
+        if row < height and col < width:
+            if ascii_only:
+                value = value.translate(ASCII_GRAPHICS)
+            screen.addstr(row, col, value[:width - col], style)
+
+    top = draw_header(write, width, height, view, refreshed, colors)
+    if view.show_colors:
+        draw_color_palette(write, top, width, height, view, colors["heading"] | curses.A_BOLD)
+        screen.refresh()
+        return
+
+    errors = []
+    if traffic.errors:
+        errors.append("Firewall log: " + terminal_text(traffic.errors[0]))
+    if logins.errors:
+        errors.append("Cowrie log: " + terminal_text(logins.errors[0]))
+    end = height - bool(errors)
+    if errors:
+        write(end, 0, " | ".join(errors), colors["Failed"])
+    draw_dashboard(write, top, width, end, traffic, logins, view, colors)
+
+    screen.refresh()
+
+
+def draw_loading(screen, period, title_style):
+    _, columns = screen.getmaxyx()
+    screen.erase()
+    if columns > 1:
+        screen.addstr(0, 0, "dshieldtop"[:columns - 1], title_style)
+    if columns > 13:
+        label = f"Loading {PERIOD_LABELS[period]}"
+        screen.addstr(0, 12, label[:columns - 13], curses.A_DIM)
+    screen.refresh()
+
+
+def monitor(screen, options):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+
+    view = View()
+    colors = {"heading": curses.A_NORMAL, "Accepted": curses.A_NORMAL, "Failed": curses.A_NORMAL}
+    background = curses.COLOR_BLACK
+    if curses.has_colors():
+        try:
+            curses.use_default_colors()
+            background = -1
+        except curses.error:
+            pass
+        if curses.COLOR_PAIRS > ACCENT_PAIR:
+            view.accent_colors = tuple(entry for entry in ACCENT_COLORS if entry[1] < curses.COLORS)
+        if view.accent_colors:
+            curses.init_pair(ACCENT_PAIR, view.accent_colors[0][1], background)
+            colors["heading"] = curses.color_pair(ACCENT_PAIR)
+        for pair, name, color in ((2, "Accepted", curses.COLOR_GREEN), (3, "Failed", curses.COLOR_RED)):
+            if pair < curses.COLOR_PAIRS and color < curses.COLORS:
+                curses.init_pair(pair, color, background)
+                colors[name] = curses.color_pair(pair)
+
+    firewall = FirewallHistory(options.firewall_log)
+    cowrie = CowrieHistory(options.log)
+    snapshots = {}
+
+    def capture(now):
+        traffic = firewall.summarize(int(now) + 1, view.period)
+        logins = cowrie.summarize(now, options.rows, view.period)
+        snapshots[view.period] = (logins, traffic)
+
+    deadline = 0.0
+    refreshed = "-"
+    draw_loading(screen, view.period, colors["Accepted"] | curses.A_BOLD)
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            now = time.time()
+            snapshots.clear()
+            capture(now)
+            refreshed = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+            draw(screen, *snapshots[view.period], view, refreshed, colors)
+            deadline = None if view.paused else time.monotonic() + options.interval
+
+        if deadline is None:
+            screen.timeout(-1)
+        else:
+            remaining = max(0, min(1, deadline - time.monotonic()))
+            screen.timeout(math.ceil(remaining * 1000))
+        key = screen.getch()
+        if key in (ord("q"), ord("Q")):
+            return
+        if key in (ord("k"), ord("K")):
+            view.show_colors = not view.show_colors
+        elif key in (ord("c"), ord("C")) and view.accent_colors:
+            step = 1 if key == ord("c") else -1
+            view.accent_index = (view.accent_index + step) % len(view.accent_colors)
+            curses.init_pair(ACCENT_PAIR, view.accent_colors[view.accent_index][1], background)
+        elif view.show_colors and key != curses.KEY_RESIZE:
+            continue
+        elif key == ord(" "):
+            view.paused = not view.paused
+            deadline = None if view.paused else 0.0
+            if not view.paused:
+                continue
+        elif key in (ord("r"), ord("R")):
+            deadline = 0.0
+            continue
+        elif key in (ord("t"), ord("T")):
+            view.period = view.alternate_period
+            view.bucket_ago = 0
+            if view.period not in snapshots:
+                capture(now)
+                if not view.paused:
+                    deadline = time.monotonic() + options.interval
+        elif key == curses.KEY_LEFT:
+            _, traffic = snapshots[view.period]
+            view.bucket_ago = min(len(traffic.buckets) - 1, view.bucket_ago + 1)
+        elif key == curses.KEY_RIGHT:
+            view.bucket_ago = max(0, view.bucket_ago - 1)
+        elif key != curses.KEY_RESIZE:
+            continue
+        draw(screen, *snapshots[view.period], view, refreshed, colors)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "-i", "--interval", type=float, default=1, metavar="SECONDS",
+        help="refresh interval, at least 1 second (default: 1)",
+    )
+    parser.add_argument(
+        "-n", "--rows", type=int, default=20, metavar="COUNT",
+        help="maximum number of attempts to display (default: 20)",
+    )
+    parser.add_argument(
+        "--log", type=Path, default=DEFAULT_LOG, metavar="PATH",
+        help=f"Cowrie JSON log (default: {DEFAULT_LOG})",
+    )
+    parser.add_argument(
+        "--firewall-log", type=Path, default=FIREWALL_LOG, metavar="PATH",
+        help=f"DShield firewall log, with numbered rotations (default: {FIREWALL_LOG})",
+    )
+    options = parser.parse_args()
+    if not math.isfinite(options.interval) or options.interval < 1:
+        parser.error("--interval must be a finite number of at least 1 second")
+    if options.rows < 1:
+        parser.error("--rows must be at least 1")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.exit(1, "dshieldtop needs an interactive terminal.\n")
+
+    try:
+        curses.wrapper(monitor, options)
+    except KeyboardInterrupt:
+        pass
+    except curses.error as exc:
+        parser.exit(1, f"dshieldtop: terminal error: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
